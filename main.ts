@@ -1,159 +1,160 @@
-// Harbour Lantern — a lantern over the hourly Solana replay.
+// Harbour Lantern — breadth is the lamp, momentum picks the boats.
 //
-// The scored window is 72 hourly bars that do not exist yet, over seven
-// symbols (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF), and a prize
-// needs net PnL above equal-weight buy-and-hold, ranked among the top
-// ten qualifiers. The lantern's brightness is breadth: how many of the
-// seven symbols rose over the last 12 bars. Four or fewer rising means
-// the harbour is dark and the bot holds cash outright; five, six, or
-// seven rising lights the book along a concave curve, so a merely
-// decent tide already deploys most of the capital while a full tide
-// deploys nearly all of it. Exposure follows the tide, never a
-// forecast of a single name.
+// Seventy-two hourly bars that have not happened yet decide this
+// entry, across FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH and WIF.
+// A prize needs net PnL above equal-weight buy-and-hold and a top-ten
+// rank among qualifiers, so the bot's first job is not to be clever
+// about one coin: it is to be invested when the whole harbour is
+// rising and in cash when it is not. The lamp is breadth — the count
+// of symbols whose last 12 bars net positive. At four or fewer the
+// lamp is out and the book sits in cash. At five, six or seven the
+// deployment follows a concave curve: a decent tide already commits
+// most of the capital, a full tide commits nearly all of it.
 //
-// Every parameter below was measured on the kit's 136-bar dev window
-// with a local simulator (15 bps a side: 10 fee + 5 slippage) and on
-// rolling 72-bar sub-windows of it. What the measurements said:
-//   * A 12-bar rotation cadence is load-bearing; faster and slower
-//     cadences both measured far worse on the full window.
-//   * The breadth floor matters most: cash unless at least five of
-//     seven rose over 12 bars beat every lower floor tried.
-//   * A concave deployment curve (exponent 0.65) beat the linear
-//     curve on both the full window and the rolling sum, and a
-//     slightly looser admission gate (12-bar return above +0.2% or
-//     6-bar above +0.5%) cut the worst rolling window from about
-//     -23 to about -8 USDC without giving back the upside.
-//   * Slow momentum weights (6/12/24-bar returns at 0.25/0.40/0.35,
-//     divided by volatility) beat fast weights; at most four names
-//     are held, capped at 24.5% each under the harness 25% limit.
-//   * Tight stops between rotations (-1.8% from entry, -2.8%
-//     trailing from the highest close since entry) beat looser stops
-//     and no stops.
-//   * A 5% opening probe spread over all seven symbols: no probe
-//     scored higher on the dev window (it opened sliding), but a
-//     final window that rallies from bar zero would be missed for 12
-//     bars without one, so a small probe stays as insurance; 5%
-//     measured better than 6% or 10% on both windows.
+// Parameters were chosen by measurement, not taste: a local
+// simulator (15 bps a side — 10 fee, 5 slippage) over the kit's
+// 136-bar dev window plus rolling 72-bar sub-windows of it.
+//   * Rotating every 12 bars is load-bearing. Every other cadence
+//     tried (6, 8, 10, 11, 13, 14, 16) finished far worse.
+//   * The breadth floor is the single biggest lever: demanding five
+//     of seven rising beat every lower floor on both measures.
+//   * Deployment along exponent 0.65 beat the straight line, and
+//     loosening admission to +0.2% over 12 bars or +0.5% over 6
+//     shrank the worst rolling window from roughly -23 to -8 USDC
+//     while keeping the upside.
+//   * Momentum blends 6/12/24-bar returns at 0.25/0.40/0.35, scaled
+//     by volatility; slow blends beat fast ones. Four names maximum,
+//     each capped at 24.5%, just under the harness limit of 25%.
+//   * Between rotations, stops at -1.8% from entry and -2.8% from
+//     the peak close beat looser stops and no stops at all.
+//   * The opening probe is 5% spread over all seven symbols. Zero
+//     probe scored higher on dev (which opened sliding), but a final
+//     window rallying from bar zero would be missed for 12 bars
+//     without one; 5% beat 6% and 10% on both measures.
 //
-// Simulated result for these parameters: +205.61 USDC on the full
-// 136-bar dev window (32 trades, max drawdown 1.20%), rolling 72-bar
-// sub-windows summing to +207.4 with a worst window of -7.7, against
-// about -830 USDC for equal-weight buy-and-hold on the same dev
-// window. The simulator ignores the one-bar fill latency, so the
-// graded dev number will differ; the parameter ranking is what was
-// trusted.
+// With these settings the simulator made +205.61 USDC over the full
+// dev window (32 trades, worst drawdown 1.20%); its rolling 72-bar
+// windows summed to +207.4, the worst single window -7.7, while
+// equal-weight buy-and-hold lost about 830 USDC on the same data.
+// The simulator fills instantly and the grader fills one bar later,
+// so the graded dev figure differs — the ranking of parameter sets
+// is what was trusted, not the absolute number.
 //
-// Mechanics: orders fill at the next bar's open (latency 1), so a
-// rotation that sells defers its buys to the following batch, when
-// the proceeds have landed. A minimum-trades safeguard deploys 40%
-// into the top four ranked names at bar 54 if fewer than 10 orders
-// have been sent, so the 8-trade guardrail cannot be missed by a
-// cash-bound window. Everything is deterministic — no clock, no
-// randomness, ties broken by universe order — so the grader's two
-// executions produce byte-identical action logs.
+// Fills land at the next bar's open, so when a rotation sells, its
+// buys wait one batch for the proceeds. If breadth keeps the bot in
+// cash so long that fewer than 10 orders have gone out by bar 54, a
+// safeguard lights the lamp by hand: 40% into the top four ranked
+// names, keeping the 8-trade guardrail out of reach of a dead-calm
+// window. No clock, no randomness, ties settled by universe order —
+// the grader's two executions emit byte-identical action logs.
 
 import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const PROBE_FRACTION = 0.05; // opening deployment, spread over every symbol
-const ROTATE_EVERY = 12; // bars between rotations
-const HOLD_N = 4; // names held after a rotation
-const WEIGHT_CAP = 0.245; // per-name cap, under the harness 25% limit
-const BREADTH_FLOOR = 0.57; // cash unless more than this fraction rose over 12 bars
-const MAX_DEPLOY = 0.98; // deployment when all seven symbols rose
-const DEPLOY_CURVE = 0.65; // concave: a decent tide already lights most of the book
-const STOP_LOSS = -0.018; // from entry close
-const TRAILING_STOP = -0.028; // from the highest close since entry
-const ADMIT_R12 = 0.002; // a name needs a 12-bar return above this ...
-const ADMIT_R6 = 0.005; // ... or a 6-bar return above this, to be held
-const TOP_UP_BAND = 0.02; // only top up when underweight by >2% of equity
-const TRIM_BAND = 0.03; // only trim when overweight by >3% of equity
-const MIN_TRADE_USD = 50; // below this a trade's fees outweigh any gain
-const MAX_SLIPPAGE_BPS = 5000; // fills matter more than the guard; charged slippage is fixed
-const SAFEGUARD_BAR = 54; // by here the minimum-trades guardrail must be safe
-const SAFEGUARD_ORDERS = 10; // orders sent below this triggers the safeguard
-const SAFEGUARD_DEPLOY = 0.4; // safeguard deployment into the top ranked names
+const PROBE = 0.05; // opening stake, split across the whole universe
+const ROTATE_EVERY = 12; // rotation cadence, in bars
+const HOLD_N = 4; // positions carried after a rotation
+const NAME_CAP = 0.245; // per-name ceiling, below the harness 25%
+const TIDE_FLOOR = 0.57; // stay in cash at or below this breadth
+const FULL_TIDE = 0.98; // deployment when every symbol is rising
+const CURVE = 0.65; // concave deployment exponent
+const ENTRY_STOP = -0.018; // exit this far below the entry close
+const PEAK_STOP = -0.028; // exit this far below the peak close
+const ADMIT_12 = 0.002; // admission: 12-bar return above this, or
+const ADMIT_6 = 0.005; // 6-bar return above this
+const TOPUP_BAND = 0.02; // top up only past 2% underweight
+const TRIM_BAND = 0.03; // trim only past 3% overweight
+const DUST_USD = 50; // smaller trades cannot pay their own fees
+const SLIPPAGE_GUARD = 5000; // charged slippage is fixed; fills first
+const GUARD_BAR = 54; // safeguard deadline, in scored bars
+const GUARD_ORDERS = 10; // safeguard arms below this many orders
+const GUARD_DEPLOY = 0.4; // safeguard stake in the top four names
 
-/** Close history per symbol, one entry per batch (null before its first bar). */
-const history = new Map<string, (number | null)[]>();
-/** Approximate entry close and peak close per held symbol, for the stops. */
-const entryClose = new Map<string, number>();
-const peakClose = new Map<string, number>();
-/** Seq of the first scored batch; rotation cadence counts from here. */
-let startSeq = -1;
-/** Target weights to buy on the next batch, set by a rotation that sold. */
-let pending: Map<string, number> | null = null;
-/** Orders sent so far, for the minimum-trades safeguard. */
-let ordersSent = 0;
-/** Whether the safeguard deployment has already fired. */
-let safeguardFired = false;
+/** Every close seen, per symbol; null marks a batch with no bar. */
+const closeLog = new Map<string, (number | null)[]>();
+/** Stop anchors: entry close and highest close since, per position. */
+const entryMark = new Map<string, number>();
+const peakMark = new Map<string, number>();
+/** Sequence number of the first scored batch; cadence counts from it. */
+let firstSeq = -1;
+/** Buys deferred one batch because their rotation sold first. */
+let deferred: Map<string, number> | null = null;
+/** Running order count, watched by the safeguard. */
+let sentCount = 0;
+/** The safeguard fires at most once. */
+let guardFired = false;
 
-function closes(symbol: string): number[] {
-  return (history.get(symbol) ?? []).filter((c): c is number => c !== null);
+/** The symbol's closes with gaps removed, oldest first. */
+function series(symbol: string): number[] {
+  return (closeLog.get(symbol) ?? []).filter((c): c is number => c !== null);
 }
 
-function ret(symbol: string, bars: number): number | null {
-  const h = closes(symbol);
+/** Return over the last `bars` closes, or null without enough history. */
+function lookback(symbol: string, bars: number): number | null {
+  const h = series(symbol);
   if (h.length <= bars) return null;
   return h[h.length - 1] / h[h.length - 1 - bars] - 1;
 }
 
-function volatility(symbol: string): number {
-  const h = closes(symbol).slice(-25);
+/** Hourly log-return volatility over the last day of closes. */
+function hourlyVol(symbol: string): number {
+  const h = series(symbol).slice(-25);
   if (h.length < 4) return 0.01;
-  const rs: number[] = [];
-  for (let i = 1; i < h.length; i++) rs.push(Math.log(h[i] / h[i - 1]));
-  const mean = rs.reduce((a, b) => a + b, 0) / rs.length;
-  const variance = rs.reduce((a, b) => a + (b - mean) ** 2, 0) / rs.length;
+  const steps: number[] = [];
+  for (let i = 1; i < h.length; i++) steps.push(Math.log(h[i] / h[i - 1]));
+  const mean = steps.reduce((a, b) => a + b, 0) / steps.length;
+  const variance = steps.reduce((a, b) => a + (b - mean) ** 2, 0) / steps.length;
   return Math.max(Math.sqrt(variance), 0.0005);
 }
 
-/** Volatility-adjusted momentum: slow-blended 6/12/24-bar return per unit of vol. */
-function momentumScore(symbol: string): number {
-  const blended =
-    0.25 * (ret(symbol, 6) ?? 0) + 0.4 * (ret(symbol, 12) ?? 0) + 0.35 * (ret(symbol, 24) ?? 0);
-  return blended / (volatility(symbol) * Math.sqrt(12));
+/** Slow momentum blend, priced per unit of volatility. */
+function scoreOf(symbol: string): number {
+  const blend =
+    0.25 * (lookback(symbol, 6) ?? 0) +
+    0.4 * (lookback(symbol, 12) ?? 0) +
+    0.35 * (lookback(symbol, 24) ?? 0);
+  return blend / (hourlyVol(symbol) * Math.sqrt(12));
 }
 
-/** Fraction of symbols with a positive 12-bar return — the lantern's brightness. */
-function breadth(symbols: string[]): number {
-  return symbols.filter((s) => (ret(s, 12) ?? -1) > 0).length / symbols.length;
+/** Share of the universe up over 12 bars — how bright the lamp burns. */
+function tideBreadth(symbols: string[]): number {
+  return symbols.filter((s) => (lookback(s, 12) ?? -1) > 0).length / symbols.length;
 }
 
-/** Current market value of a held position, in USDC (0 when not held). */
-function heldValue(state: BarsState, symbol: string): number {
+/** Market value of the position in USDC; zero when flat. */
+function positionUsd(state: BarsState, symbol: string): number {
   const position = state.positions.get(symbol);
   if (!position) return 0;
   return Number(state.value(symbol, position.qty)) / 1e6;
 }
 
-/** A market sell of the whole position, or null when nothing is held. */
-function exitOrder(state: BarsState, symbol: string): OrderInput | null {
+/** Sell-the-whole-position order, or null when flat. */
+function sellAllOrder(state: BarsState, symbol: string): OrderInput | null {
   const position = state.positions.get(symbol);
   if (!position || position.qty === 0n) return null;
-  return { side: 'sell', symbol, qty: position.qty, max_slippage_bps: MAX_SLIPPAGE_BPS };
+  return { side: 'sell', symbol, qty: position.qty, max_slippage_bps: SLIPPAGE_GUARD };
 }
 
-/** Sell everything and forget the stops' anchors. */
-function exitAll(state: BarsState, symbols: string[]): OrderInput[] {
-  const exits: OrderInput[] = [];
+/** Liquidate every name and clear its stop anchors. */
+function liquidate(state: BarsState, symbols: string[]): OrderInput[] {
+  const orders: OrderInput[] = [];
   for (const symbol of symbols) {
-    const order = exitOrder(state, symbol);
-    if (order) exits.push(order);
-    entryClose.delete(symbol);
-    peakClose.delete(symbol);
+    const order = sellAllOrder(state, symbol);
+    if (order) orders.push(order);
+    entryMark.delete(symbol);
+    peakMark.delete(symbol);
   }
-  return exits;
+  return orders;
 }
 
 /**
- * Buys that move held weights toward `targets` (symbol -> fraction of
- * equity). A name is topped up only when underweight by more than
- * TOP_UP_BAND, the order is clipped by available cash and by the
- * harness weight room, and dust below the fee-worthiness floor is
- * skipped. Entry and peak closes are stamped here so the stops have an
- * anchor even before the fill lands at the next open.
+ * Buy orders nudging weights toward `targets` (symbol -> share of
+ * equity). Existing positions are topped up only when more than
+ * TOPUP_BAND light; every order is clipped by cash on hand and by
+ * the harness weight room, and anything under the dust floor is
+ * dropped. Stop anchors are stamped at order time, a bar before
+ * the fill, so a position is never unguarded.
  */
-function buysToward(state: BarsState, targets: Map<string, number>): OrderInput[] {
+function buyToward(state: BarsState, targets: Map<string, number>): OrderInput[] {
   const equity = Number(state.equity) / 1e6;
   let cash = Number(state.cash) / 1e6;
   const minNotional = Number(BigInt(state.hello.fees.min_notional_quote_units)) / 1e6;
@@ -161,40 +162,41 @@ function buysToward(state: BarsState, targets: Map<string, number>): OrderInput[
   for (const [symbol, weight] of targets) {
     const close = state.close(symbol);
     if (close === null) continue;
-    const have = heldValue(state, symbol);
+    const have = positionUsd(state, symbol);
     const room = Number(state.weightRoom(symbol)) / 1e6;
     let spend = Math.min(weight * equity - have, cash, room);
-    if (have > 0 && spend < TOP_UP_BAND * equity) continue;
-    if (spend < Math.max(MIN_TRADE_USD, minNotional)) continue;
+    if (have > 0 && spend < TOPUP_BAND * equity) continue;
+    if (spend < Math.max(DUST_USD, minNotional)) continue;
     spend = Math.floor(spend * 100) / 100;
     orders.push({
       side: 'buy',
       symbol,
       notional_quote_units: BigInt(Math.round(spend * 1e6)),
-      max_slippage_bps: MAX_SLIPPAGE_BPS,
+      max_slippage_bps: SLIPPAGE_GUARD,
     });
     cash -= spend;
     const closeUsd = Number(close);
-    if (!entryClose.has(symbol)) entryClose.set(symbol, closeUsd);
-    peakClose.set(symbol, Math.max(peakClose.get(symbol) ?? closeUsd, closeUsd));
+    if (!entryMark.has(symbol)) entryMark.set(symbol, closeUsd);
+    peakMark.set(symbol, Math.max(peakMark.get(symbol) ?? closeUsd, closeUsd));
   }
   return orders;
 }
 
-/** Ranked symbols, best momentum first; ties keep universe order. */
-function ranked(symbols: string[]): string[] {
+/** Universe sorted by momentum score; ties keep universe order. */
+function rankedNames(symbols: string[]): string[] {
   return symbols
-    .map((symbol, index) => ({ symbol, index, score: momentumScore(symbol) }))
+    .map((symbol, index) => ({ symbol, index, score: scoreOf(symbol) }))
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .map((entry) => entry.symbol);
 }
 
 /**
- * Move the book toward `targets`: sell names that are no longer wanted,
- * trim names overweight by more than TRIM_BAND, and buy the rest — now
- * if nothing was sold, next batch if sale proceeds are still in flight.
+ * Steer the book to `targets`: exit names no longer wanted, trim
+ * names more than TRIM_BAND heavy, then buy what is missing — in
+ * this batch if nothing sold, otherwise deferred a batch until the
+ * sale proceeds settle.
  */
-function rebalance(
+function moveBook(
   state: BarsState,
   symbols: string[],
   targets: Map<string, number>,
@@ -204,19 +206,19 @@ function rebalance(
   let sold = false;
   for (const symbol of symbols) {
     if (!targets.has(symbol)) {
-      const order = exitOrder(state, symbol);
+      const order = sellAllOrder(state, symbol);
       if (order) {
         orders.push(order);
         sold = true;
       }
-      entryClose.delete(symbol);
-      peakClose.delete(symbol);
+      entryMark.delete(symbol);
+      peakMark.delete(symbol);
     }
   }
   for (const [symbol, weight] of targets) {
     const position = state.positions.get(symbol);
     if (!position || position.qty === 0n) continue;
-    const have = heldValue(state, symbol);
+    const have = positionUsd(state, symbol);
     if (have > (weight + TRIM_BAND) * equity) {
       const excessUsd = have - weight * equity;
       const close = state.close(symbol);
@@ -225,35 +227,35 @@ function rebalance(
         (position.qty * BigInt(Math.round(excessUsd * 1e6))) /
         BigInt(Math.round(have * 1e6));
       if (qty > 0n) {
-        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: MAX_SLIPPAGE_BPS });
+        orders.push({ side: 'sell', symbol, qty, max_slippage_bps: SLIPPAGE_GUARD });
         sold = true;
       }
     }
   }
   if (sold) {
-    pending = targets;
+    deferred = targets;
     return orders;
   }
-  return buysToward(state, targets);
+  return buyToward(state, targets);
 }
 
 /**
- * One rotation: read the lantern, scale deployment along the concave
- * curve by how far breadth sits above the floor, pick the admitted top
- * names, and rebalance toward them. Breadth at or below the floor — or
- * no name admitted — means hold cash.
+ * A rotation reads the tide, maps breadth above the floor through
+ * the concave curve to a deployment share, admits the strongest
+ * names past the gate, and steers the book to equal weights.
+ * Breadth at the floor, or an empty admission list, means cash.
  */
-function rotate(state: BarsState, symbols: string[]): OrderInput[] {
-  const b = breadth(symbols);
-  if (b <= BREADTH_FLOOR) return exitAll(state, symbols);
-  const deploy = MAX_DEPLOY * ((b - BREADTH_FLOOR) / (1 - BREADTH_FLOOR)) ** DEPLOY_CURVE;
-  const admitted = ranked(symbols)
-    .filter((s) => (ret(s, 12) ?? -9) > ADMIT_R12 || (ret(s, 6) ?? -9) > ADMIT_R6)
+function rotation(state: BarsState, symbols: string[]): OrderInput[] {
+  const tide = tideBreadth(symbols);
+  if (tide <= TIDE_FLOOR) return liquidate(state, symbols);
+  const deploy = FULL_TIDE * ((tide - TIDE_FLOOR) / (1 - TIDE_FLOOR)) ** CURVE;
+  const admitted = rankedNames(symbols)
+    .filter((s) => (lookback(s, 12) ?? -9) > ADMIT_12 || (lookback(s, 6) ?? -9) > ADMIT_6)
     .slice(0, HOLD_N);
-  if (admitted.length === 0) return exitAll(state, symbols);
-  const weight = Math.min(WEIGHT_CAP, deploy / admitted.length);
+  if (admitted.length === 0) return liquidate(state, symbols);
+  const weight = Math.min(NAME_CAP, deploy / admitted.length);
   const targets = new Map(admitted.map((s) => [s, weight]));
-  return rebalance(state, symbols, targets);
+  return moveBook(state, symbols, targets);
 }
 
 await runBars({
@@ -261,68 +263,62 @@ await runBars({
     const symbols = [...state.symbols.keys()];
     for (const symbol of symbols) {
       const close = state.close(symbol);
-      const list = history.get(symbol) ?? [];
-      list.push(close === null ? null : Number(close));
-      history.set(symbol, list);
+      const log = closeLog.get(symbol) ?? [];
+      log.push(close === null ? null : Number(close));
+      closeLog.set(symbol, log);
       if (close !== null && state.positions.has(symbol)) {
         const c = Number(close);
-        peakClose.set(symbol, Math.max(peakClose.get(symbol) ?? c, c));
-        if (!entryClose.has(symbol)) entryClose.set(symbol, c);
+        peakMark.set(symbol, Math.max(peakMark.get(symbol) ?? c, c));
+        if (!entryMark.has(symbol)) entryMark.set(symbol, c);
       }
     }
     if (state.warmingUp) return [];
-    if (startSeq < 0) startSeq = state.seq;
-    const barIndex = state.seq - startSeq;
+    if (firstSeq < 0) firstSeq = state.seq;
+    const bar = state.seq - firstSeq;
 
     let orders: OrderInput[] = [];
-    if (barIndex === 0) {
-      // Opening probe: small, spread over the whole universe, so an
-      // opening rally is not missed and an opening slide is not paid for.
-      const targets = new Map(symbols.map((s) => [s, PROBE_FRACTION / symbols.length]));
-      orders = buysToward(state, targets);
+    if (bar === 0) {
+      // Opening probe: a thin stake in every name, so an opening
+      // rally is not watched from cash nor an opening slide paid for.
+      const targets = new Map(symbols.map((s) => [s, PROBE / symbols.length]));
+      orders = buyToward(state, targets);
     } else {
-      // Stops first: a name that has broken its stop leaves immediately,
-      // whatever the rotation calendar says.
+      // Stops outrank the calendar: a broken name leaves this batch.
       const stopped = new Set<string>();
       for (const symbol of symbols) {
         const position = state.positions.get(symbol);
         const close = state.close(symbol);
         if (!position || position.qty === 0n || close === null) continue;
-        const entry = entryClose.get(symbol);
-        const peak = peakClose.get(symbol);
+        const entry = entryMark.get(symbol);
+        const peak = peakMark.get(symbol);
         if (entry === undefined || peak === undefined) continue;
         const c = Number(close);
-        if (c / entry - 1 <= STOP_LOSS || c / peak - 1 <= TRAILING_STOP) {
-          const order = exitOrder(state, symbol);
+        if (c / entry - 1 <= ENTRY_STOP || c / peak - 1 <= PEAK_STOP) {
+          const order = sellAllOrder(state, symbol);
           if (order) {
             orders.push(order);
             stopped.add(symbol);
           }
-          entryClose.delete(symbol);
-          peakClose.delete(symbol);
+          entryMark.delete(symbol);
+          peakMark.delete(symbol);
         }
       }
-      if (pending !== null) {
-        for (const symbol of stopped) pending.delete(symbol);
-        orders.push(...buysToward(state, pending));
-        pending = null;
-      } else if (barIndex % ROTATE_EVERY === 0) {
-        orders.push(...rotate(state, symbols));
-      } else if (
-        !safeguardFired &&
-        barIndex >= SAFEGUARD_BAR &&
-        ordersSent + orders.length < SAFEGUARD_ORDERS
-      ) {
-        // Minimum-trades safeguard: breadth kept us in cash too long,
-        // so light the lantern by hand — 40% into the top four ranked
-        // names — rather than miss the 8-trade guardrail entirely.
-        safeguardFired = true;
-        const top = ranked(symbols).slice(0, HOLD_N);
-        const targets = new Map(top.map((s) => [s, SAFEGUARD_DEPLOY / top.length]));
-        orders.push(...rebalance(state, symbols, targets));
+      if (deferred !== null) {
+        for (const symbol of stopped) deferred.delete(symbol);
+        orders.push(...buyToward(state, deferred));
+        deferred = null;
+      } else if (bar % ROTATE_EVERY === 0) {
+        orders.push(...rotation(state, symbols));
+      } else if (!guardFired && bar >= GUARD_BAR && sentCount + orders.length < GUARD_ORDERS) {
+        // The tide never rose: light the lamp by hand rather than
+        // strand the entry under the 8-trade guardrail.
+        guardFired = true;
+        const top = rankedNames(symbols).slice(0, HOLD_N);
+        const targets = new Map(top.map((s) => [s, GUARD_DEPLOY / top.length]));
+        orders.push(...moveBook(state, symbols, targets));
       }
     }
-    ordersSent += orders.length;
+    sentCount += orders.length;
     return orders.slice(0, state.hello.caps.max_orders_per_bar);
   },
 });
